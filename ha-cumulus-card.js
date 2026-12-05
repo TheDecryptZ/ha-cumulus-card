@@ -2,7 +2,7 @@
  * Cumulus Card — carte Lovelace pour piloter et suivre un cumulus (chauffe-eau)
  * Licence MIT — https://github.com/TheDecryptZ/ha-cumulus-card
  */
-const CUMULUS_CARD_VERSION = "1.0.0";
+const CUMULUS_CARD_VERSION = "1.1.0";
 
 /* ------------------------------------------------------------------ */
 /* Configuration par défaut                                            */
@@ -24,7 +24,10 @@ const CUMULUS_DEFAULTS = {
   tempo_tomorrow: "sensor.myelectricaldata_tempo_tomorrow",
   automation: "automation.gestion_cumulus_tempo_rte_dev",
   force_duration: 3, // heures, si le timer n'expose pas sa durée
-  confirm_force: true, // demande une confirmation avant de lancer la marche forcée
+  confirm_force: true, // demande une confirmation (et le choix de la durée) avant de lancer la marche forcée
+  force_durations: [3, 6, 9, 12], // durées proposées, en heures
+  notify_service: "", // ex. notify.mobile_app_mon_telephone ; vide = pas de notification
+  notify_default: true, // notification cochée par défaut dans la confirmation
   schedule_start: "22:01",
   schedule_end: "06:00",
   schedule_parity: 0, // 0 : nuits dont le quantième ordinal est pair (comme l'automatisation)
@@ -51,9 +54,15 @@ const CUMULUS_I18N = {
     toggle: "Allumer / éteindre le cumulus",
     power: "Puissance", voltage: "Tension", current: "Courant", energy: "Énergie",
     force: "Marche forcée", force_on: "Active", force_off: "Désactivée",
-    force_hint: "{d} h max, puis retour au programme",
+    force_hint: "{d} max, puis retour au programme",
+    force_hint_choice: "Durée au choix ({list}), puis retour au programme",
+    ends_at: "fin à {t}",
     confirm_title: "Lancer la marche forcée ?",
-    confirm_text: "Le cumulus chauffera pendant {d} h, même en heures pleines.",
+    duration_label: "Durée de chauffe",
+    confirm_text: "Le cumulus chauffera pendant {d}, jusqu'à {t}, même en heures pleines.",
+    notify_label: "Me notifier sur mon téléphone",
+    notify_title: "🚿 Cumulus – marche forcée",
+    notify_launch: "Marche forcée lancée pour {d}, fin prévue à {t}.",
     confirm: "Confirmer", cancel: "Annuler",
     remaining: "restant", paused: "En pause",
     costs: "Coûts", day: "Jour", month: "Mois", cycle: "Cycle",
@@ -70,9 +79,15 @@ const CUMULUS_I18N = {
     toggle: "Turn water heater on / off",
     power: "Power", voltage: "Voltage", current: "Current", energy: "Energy",
     force: "Boost", force_on: "On", force_off: "Off",
-    force_hint: "{d} h max, then back to schedule",
+    force_hint: "{d} max, then back to schedule",
+    force_hint_choice: "Choose the duration ({list}), then back to schedule",
+    ends_at: "ends at {t}",
     confirm_title: "Start the boost?",
-    confirm_text: "The water heater will run for {d} h, even at peak hours.",
+    duration_label: "Heating duration",
+    confirm_text: "The water heater will run for {d}, until {t}, even at peak hours.",
+    notify_label: "Notify me on my phone",
+    notify_title: "🚿 Water heater – boost",
+    notify_launch: "Boost started for {d}, ends at {t}.",
     confirm: "Confirm", cancel: "Cancel",
     remaining: "left", paused: "Paused",
     costs: "Costs", day: "Day", month: "Month", cycle: "Cycle",
@@ -105,6 +120,7 @@ const CUMULUS_ICONS = {
   euro: '<path d="M18 6.5A7 7 0 1 0 18 17.5"/><path d="M4 10h9"/><path d="M4 14h9"/>',
   history: '<path d="M3.5 12a8.5 8.5 0 1 0 2.5-6"/><path d="M3.5 4v4.5H8"/><path d="M12 8v4.5l3 1.5"/>',
   calendar: '<rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17"/><path d="M8 3v4"/><path d="M16 3v4"/>',
+  bell: '<path d="M18 16v-5a6 6 0 1 0-12 0v5l-2 2h16z"/><path d="M10 21h4"/>',
   palette: '<circle cx="8" cy="9" r="2.2"/><circle cx="15" cy="8" r="2.2"/><circle cx="12" cy="15" r="2.2"/>',
 };
 
@@ -220,6 +236,9 @@ class CumulusCard extends HTMLElement {
     this._ready = false;
     this._confirming = false;
     this._confirmTimer = null;
+    this._pick = null;
+    this._notifyOn = true;
+    this._pending = null;
   }
 
   static getConfigElement() {
@@ -255,6 +274,7 @@ class CumulusCard extends HTMLElement {
   set hass(hass) {
     this._hass = hass;
     if (!this._config) return;
+    this._checkPending();
     const sig = this._computeSignature();
     if (sig !== this._signature) {
       this._signature = sig;
@@ -375,7 +395,7 @@ class CumulusCard extends HTMLElement {
 
   _startTick() {
     if (this._tick) clearInterval(this._tick);
-    this._tick = setInterval(() => this._updateCountdown(), 1000);
+    this._tick = setInterval(() => { this._checkPending(); this._updateCountdown(); }, 1000);
   }
 
   _updateCountdown() {
@@ -408,6 +428,31 @@ class CumulusCard extends HTMLElement {
     this._hass.callService("homeassistant", "toggle", { entity_id: id });
   }
 
+  _durations() {
+    const raw = Array.isArray(this._config.force_durations) ? this._config.force_durations : [3, 6, 9, 12];
+    const list = raw.map(Number).filter((n) => Number.isFinite(n) && n > 0 && n <= 72);
+    return list.length ? [...new Set(list)].sort((a, b) => a - b) : [3, 6, 9, 12];
+  }
+
+  _defaultPick() {
+    const list = this._durations();
+    const wanted = Number(this._config.force_duration || 3);
+    return list.includes(wanted) ? wanted : list[0];
+  }
+
+  _hoursLabel(hours) {
+    return `${this._numberFormat(hours, 1)} h`;
+  }
+
+  _hms(seconds) {
+    const s = Math.round(seconds);
+    return `${cumulusPad(Math.floor(s / 3600))}:${cumulusPad(Math.floor((s % 3600) / 60))}:${cumulusPad(s % 60)}`;
+  }
+
+  _notifyAvailable() {
+    return /^[a-z0-9_]+\.[a-z0-9_]+$/i.test(String(this._config.notify_service || ""));
+  }
+
   _toggleForce() {
     const id = this._config.force_boolean;
     if (!id || !this._hass) return;
@@ -417,7 +462,8 @@ class CumulusCard extends HTMLElement {
       this._askConfirm();
       return;
     }
-    this._callForce(id);
+    if (active) this._callForce(id);
+    else this._launch(null, this._notifyAvailable() && this._config.notify_default !== false);
   }
 
   _callForce(id) {
@@ -425,8 +471,75 @@ class CumulusCard extends HTMLElement {
     this._hass.callService("input_boolean", "toggle", { entity_id: id });
   }
 
+  /**
+   * Lance la marche forcée. Si la durée choisie diffère de celle du minuteur,
+   * la carte redémarre ensuite le minuteur avec la bonne durée (voir _checkPending).
+   */
+  _launch(hours, notify) {
+    const id = this._config.force_boolean;
+    if (!id || !this._hass) return;
+    const defaultSeconds = this._timerTotal();
+    const seconds = hours ? hours * 3600 : defaultSeconds;
+    this._callForce(id);
+    if (hours && this._config.force_timer && Math.abs(seconds - defaultSeconds) > 60) {
+      this._pending = { seconds, since: Date.now(), sent: 0, tries: 0 };
+    }
+    if (notify) this._notifyLaunch(seconds);
+  }
+
+  _notifyLaunch(seconds) {
+    if (!this._notifyAvailable() || !this._hass) return;
+    const [domain, service] = String(this._config.notify_service).split(".");
+    const end = new Date(Date.now() + seconds * 1000);
+    this._hass.callService(domain, service, {
+      title: this._t("notify_title"),
+      message: this._t("notify_launch", { d: this._hoursLabel(seconds / 3600), t: this._time(end) }),
+      data: { tag: "cumulus_marche_forcee" },
+    });
+  }
+
+  /**
+   * Le minuteur est démarré par l'automatisation avec sa durée par défaut.
+   * Quand l'utilisateur a choisi une autre durée, on le redémarre avec la bonne
+   * (timer.start + duration) dès qu'il est actif, jusqu'à 3 essais en 20 s.
+   */
+  _checkPending() {
+    const p = this._pending;
+    if (!p || !this._hass) return;
+    const now = Date.now();
+    if (now - p.since > 20000 || p.tries >= 3) { this._pending = null; return; }
+    const bool = this._stateObj("force_boolean");
+    const timer = this._stateObj("force_timer");
+    if (!bool || bool.state !== "on" || !timer) return;
+    if (timer.state === "active") {
+      const finishes = Date.parse(timer.attributes?.finishes_at || "");
+      if (Number.isFinite(finishes) && Math.abs((finishes - now) / 1000 - p.seconds) <= 180) {
+        this._pending = null;
+        return;
+      }
+      if (now - p.sent > 4000) this._startTimer(p);
+    } else if (timer.state === "idle" && now - p.since > 4000 && now - p.sent > 4000) {
+      this._startTimer(p);
+    }
+  }
+
+  _startTimer(p) {
+    p.sent = Date.now();
+    p.tries += 1;
+    this._hass.callService("timer", "start", {
+      entity_id: this._config.force_timer,
+      duration: this._hms(p.seconds),
+    });
+  }
+
   _askConfirm() {
     this._confirming = true;
+    this._pick = this._defaultPick();
+    this._notifyOn = this._config.notify_default !== false;
+    this._touchConfirm();
+  }
+
+  _touchConfirm() {
     clearTimeout(this._confirmTimer);
     // Annulation automatique : une confirmation oubliée ne reste pas ouverte.
     this._confirmTimer = setTimeout(() => this._endConfirm(), 10000);
@@ -449,10 +562,21 @@ class CumulusCard extends HTMLElement {
       if (!node.dataset) continue;
       if (node.dataset.action === "toggle-switch") { this._toggleSwitch(); return; }
       if (node.dataset.action === "toggle-force") { this._toggleForce(); return; }
+      if (node.dataset.action === "pick-duration") {
+        this._pick = Number(node.dataset.hours);
+        this._touchConfirm();
+        return;
+      }
+      if (node.dataset.action === "toggle-notify") {
+        this._notifyOn = !this._notifyOn;
+        this._touchConfirm();
+        return;
+      }
       if (node.dataset.action === "confirm-force") {
-        const id = this._config.force_boolean;
+        const hours = this._pick || this._defaultPick();
+        const notify = this._notifyAvailable() && this._notifyOn;
         this._endConfirm();
-        if (id && this._hass) this._callForce(id);
+        this._launch(hours, notify);
         return;
       }
       if (node.dataset.action === "cancel-force") { this._endConfirm(); return; }
@@ -521,34 +645,56 @@ class CumulusCard extends HTMLElement {
     return `<section><div class="grid metrics">${cells}</div></section>`;
   }
 
+  _renderConfirm() {
+    const hours = this._pick || this._defaultPick();
+    const end = new Date(Date.now() + hours * 3600 * 1000);
+    const chips = this._durations().map((h) => `
+      <button class="dur ${h === hours ? "sel" : ""}" data-action="pick-duration" data-hours="${h}"
+              aria-pressed="${h === hours}">${cumulusEscape(this._hoursLabel(h))}</button>`).join("");
+    const notifyRow = this._notifyAvailable() ? `
+      <div class="notify-row">
+        <span>${cumulusIcon("bell", 18)}${cumulusEscape(this._t("notify_label"))}</span>
+        <button class="switch ${this._notifyOn ? "on" : ""}" role="switch" aria-checked="${this._notifyOn}"
+                data-action="toggle-notify" aria-label="${cumulusEscape(this._t("notify_label"))}"><span></span></button>
+      </div>` : "";
+    return `<section class="force confirm" role="alertdialog" aria-label="${cumulusEscape(this._t("confirm_title"))}">
+      <div class="force-title">${cumulusIcon("timer", 18)}<span>${cumulusEscape(this._t("confirm_title"))}</span></div>
+      <div class="dur-label">${cumulusEscape(this._t("duration_label"))}</div>
+      <div class="durs">${chips}</div>
+      <div class="force-detail">${cumulusEscape(this._t("confirm_text", { d: this._hoursLabel(hours), t: this._time(end) }))}</div>
+      ${notifyRow}
+      <div class="confirm-actions">
+        <button class="btn" data-action="cancel-force">${cumulusEscape(this._t("cancel"))}</button>
+        <button class="btn primary" data-action="confirm-force">${cumulusEscape(this._t("confirm"))}</button>
+      </div>
+    </section>`;
+  }
+
   _renderForce() {
     const boolState = this._stateObj("force_boolean");
     const active = boolState?.state === "on";
+    const unavailable = !boolState || boolState.state === "unavailable";
+    if (active || unavailable) this._confirming = false;
+    if (this._confirming) return this._renderConfirm();
+
     const rem = this._timerRemaining();
-    let detail = this._t("force_hint", { d: this._numberFormat(this._timerTotal() / 3600, 1) });
+    let detail;
     let progress = "";
     if (active && rem) {
       const label = rem.paused
         ? `${this._t("paused")} · ${cumulusFormatDuration(rem.seconds)}`
         : `${cumulusFormatDuration(rem.seconds)} ${this._t("remaining")}`;
-      detail = `<span data-countdown>${cumulusEscape(label)}</span>`;
+      const finishes = Date.parse(this._stateObj("force_timer")?.attributes?.finishes_at || "");
+      const endAt = !rem.paused && Number.isFinite(finishes)
+        ? ` · ${this._t("ends_at", { t: this._time(new Date(finishes)) })}` : "";
+      detail = `<span data-countdown>${cumulusEscape(label)}</span>${cumulusEscape(endAt)}`;
       const pct = Math.min(100, Math.max(0, (1 - rem.seconds / this._timerTotal()) * 100));
       progress = `<div class="bar"><div data-progress style="width:${pct}%"></div></div>`;
     } else {
-      detail = cumulusEscape(detail);
-    }
-    const unavailable = !boolState || boolState.state === "unavailable";
-    if (active || unavailable) this._confirming = false;
-    if (this._confirming) {
-      const hours = this._numberFormat(this._timerTotal() / 3600, 1);
-      return `<section class="force confirm" role="alertdialog" aria-label="${cumulusEscape(this._t("confirm_title"))}">
-        <div class="force-title">${cumulusIcon("timer", 18)}<span>${cumulusEscape(this._t("confirm_title"))}</span></div>
-        <div class="force-detail">${cumulusEscape(this._t("confirm_text", { d: hours }))}</div>
-        <div class="confirm-actions">
-          <button class="btn" data-action="cancel-force">${cumulusEscape(this._t("cancel"))}</button>
-          <button class="btn primary" data-action="confirm-force">${cumulusEscape(this._t("confirm"))}</button>
-        </div>
-      </section>`;
+      const list = this._durations();
+      detail = cumulusEscape(list.length > 1 && this._config.confirm_force !== false
+        ? this._t("force_hint_choice", { list: list.map((h) => this._hoursLabel(h)).join(" · ") })
+        : this._t("force_hint", { d: this._hoursLabel(this._timerTotal() / 3600) }));
     }
     return `<section class="force ${active ? "active" : ""}">
       <div class="force-row">
@@ -659,6 +805,15 @@ class CumulusCard extends HTMLElement {
       .force { background: var(--secondary-background-color, rgba(127,127,127,.12)); border-radius: 12px; padding: 12px; }
       .force.active { box-shadow: inset 0 0 0 2px var(--warning-color, #ff9800); }
       .force.confirm { box-shadow: inset 0 0 0 2px var(--warning-color, #ff9800); }
+      .dur-label { margin-top: 10px; font-size: 0.75rem; color: var(--secondary-text-color); }
+      .durs { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 4px; }
+      .dur { padding: 6px 14px; border-radius: 16px; border: 1px solid var(--divider-color, #ccc); background: transparent;
+        color: var(--primary-text-color); cursor: pointer; font-weight: 500; }
+      .dur:hover { border-color: var(--warning-color, #ff9800); }
+      .dur.sel { background: var(--warning-color, #ff9800); border-color: var(--warning-color, #ff9800); color: #fff; }
+      .notify-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px;
+        font-size: 0.9rem; color: var(--primary-text-color); }
+      .notify-row span { display: flex; align-items: center; gap: 8px; }
       .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
       .btn { padding: 8px 16px; border-radius: 18px; border: 1px solid var(--divider-color, #ccc); background: transparent;
         color: var(--primary-text-color); cursor: pointer; font-weight: 500; }
@@ -718,6 +873,15 @@ class CumulusCardEditor extends HTMLElement {
     return { name: key, selector: { entity: domains ? { domain: domains } : {} } };
   }
 
+  _notifyOptions() {
+    const services = Object.keys(this._hass?.services?.notify || {})
+      .filter((name) => name.startsWith("mobile_app_"))
+      .map((name) => `notify.${name}`);
+    const current = this._config.notify_service;
+    if (current && !services.includes(current)) services.push(current);
+    return services.sort().map((value) => ({ value, label: value }));
+  }
+
   _schema() {
     return [
       { name: "name", selector: { text: {} } },
@@ -738,6 +902,25 @@ class CumulusCardEditor extends HTMLElement {
           this._entity("force_timer", ["timer"]),
           { name: "force_duration", selector: { number: { min: 0.5, max: 12, step: 0.5, unit_of_measurement: "h", mode: "box" } } },
           { name: "confirm_force", selector: { boolean: {} } },
+          {
+            name: "force_durations",
+            selector: {
+              select: {
+                multiple: true, mode: "list",
+                options: [1, 2, 3, 4, 6, 8, 9, 10, 12].map((h) => ({ value: String(h), label: `${h} h` })),
+              },
+            },
+          },
+        ],
+      },
+      {
+        type: "expandable", name: "", title: "Notification smartphone", icon: "mdi:bell-outline",
+        schema: [
+          {
+            name: "notify_service",
+            selector: { select: { custom_value: true, mode: "dropdown", options: this._notifyOptions() } },
+          },
+          { name: "notify_default", selector: { boolean: {} } },
         ],
       },
       {
@@ -796,7 +979,9 @@ class CumulusCardEditor extends HTMLElement {
     return {
       name: "Nom", switch: "Cumulus (interrupteur)", power: "Puissance", voltage: "Tension", current: "Courant",
       energy: "Énergie", force_boolean: "Marche forcée (booléen)", force_timer: "Marche forcée (minuteur)",
-      force_duration: "Durée de la marche forcée", confirm_force: "Confirmer avant de lancer la marche forcée", cost_day: "Coût du jour", cost_month: "Coût du mois",
+      force_duration: "Durée proposée par défaut", confirm_force: "Confirmer avant de lancer la marche forcée",
+      force_durations: "Durées au choix", notify_service: "Service de notification (smartphone)",
+      notify_default: "Notification cochée par défaut", cost_day: "Coût du jour", cost_month: "Coût du mois",
       cost_cycle: "Coût du cycle", last_heat: "Dernière chauffe", automation: "Automatisation Tempo",
       schedule_start: "Début de la plage", schedule_end: "Fin de la plage", schedule_parity: "Nuits de chauffe",
       tempo_today: "Tempo aujourd'hui", tempo_tomorrow: "Tempo demain",
@@ -808,6 +993,8 @@ class CumulusCardEditor extends HTMLElement {
   _data() {
     const data = { ...CUMULUS_DEFAULTS, ...this._config };
     data.schedule_parity = String(data.schedule_parity ?? "0");
+    data.force_durations = (Array.isArray(data.force_durations) ? data.force_durations : [3, 6, 9, 12]).map(String);
+    if (!data.notify_service) data.notify_service = "";
     delete data.type;
     return data;
   }
@@ -821,6 +1008,10 @@ class CumulusCardEditor extends HTMLElement {
         ev.stopPropagation();
         const value = { ...ev.detail.value };
         if (value.schedule_parity !== undefined) value.schedule_parity = Number(value.schedule_parity);
+        if (Array.isArray(value.force_durations)) {
+          value.force_durations = value.force_durations.map(Number).filter((n) => n > 0).sort((a, b) => a - b);
+          if (!value.force_durations.length) value.force_durations = [3, 6, 9, 12];
+        }
         const next = { ...this._config, ...value };
         // On ne conserve que ce qui diffère des valeurs par défaut, sauf les entités.
         this._config = next;

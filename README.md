@@ -8,15 +8,16 @@
 
 Carte Lovelace pour **piloter et suivre un cumulus (chauffe-eau)** dans Home Assistant, pensée pour une chauffe programmée une nuit sur deux en heures creuses avec les couleurs **Tempo** EDF.
 
-| Cumulus arrêté | Chauffe + marche forcée | Thème sombre |
-| :---: | :---: | :---: |
-| ![Cumulus arrêté](docs/screenshot-off.png) | ![Cumulus en chauffe](docs/screenshot-on.png) | ![Thème sombre](docs/screenshot-dark.png) |
+| Cumulus arrêté | Chauffe + marche forcée | Confirmation et durée | Thème sombre |
+| :---: | :---: | :---: | :---: |
+| ![Cumulus arrêté](docs/screenshot-off.png) | ![Cumulus en chauffe](docs/screenshot-on.png) | ![Confirmation et choix de la durée](docs/screenshot-confirm.png) | ![Thème sombre](docs/screenshot-dark.png) |
 
 ## Fonctionnalités
 
 - **État et bouton on/off** du cumulus (un clic sur le titre ouvre la fiche de l'entité).
 - **Mesures** : puissance, tension, courant et énergie cumulée.
-- **Marche forcée** : interrupteur avec confirmation avant le lancement, durée restante en direct et barre de progression (3 h par défaut).
+- **Marche forcée** : interrupteur avec confirmation avant le lancement, **durée au choix (3 h, 6 h, 9 h ou 12 h)**, temps restant en direct, heure de fin et barre de progression.
+- **Notification smartphone** (optionnelle) : à la confirmation, un message « Marche forcée lancée pour 6 h, fin prévue à 14:32 » est envoyé sur votre téléphone via l'application mobile Home Assistant.
 - **Coûts** : jour, mois et cycle.
 - **Dernière chauffe** (relative : « Hier à 05:20 ») et **prochaine chauffe programmée**, calculée comme l'automatisation (une nuit sur deux, 22:01 → 06:00).
 - **Couleurs Tempo** d'aujourd'hui et de demain (bleu, blanc, rouge, inconnu).
@@ -68,8 +69,13 @@ energy: sensor.cumulus_energy
 # Marche forcée
 force_boolean: input_boolean.marche_forcee_cumulus
 force_timer: timer.cumulus_marche_forcee
-force_duration: 3            # heures, utilisé si le minuteur n'expose pas sa durée
-confirm_force: true          # confirmation avant de lancer la marche forcée
+force_duration: 3            # durée proposée par défaut (heures)
+force_durations: [3, 6, 9, 12]   # durées au choix dans la confirmation
+confirm_force: true          # confirmation (et choix de la durée) avant le lancement
+
+# Notification sur smartphone (facultatif)
+notify_service: notify.mobile_app_mon_telephone
+notify_default: true         # case « Me notifier » cochée par défaut
 
 # Coûts
 cost_day: sensor.cout_cumulus_jour
@@ -102,8 +108,11 @@ show_tempo: true
 | `power`, `voltage`, `current`, `energy` | voir ci-dessus | Capteurs de mesure ; laisser vide pour masquer une tuile. |
 | `force_boolean` | `input_boolean.marche_forcee_cumulus` | Booléen de marche forcée (interrupteur de la carte). |
 | `force_timer` | `timer.cumulus_marche_forcee` | Minuteur donnant le temps restant. |
-| `force_duration` | `3` | Durée en heures si le minuteur n'expose pas `duration`. |
-| `confirm_force` | `true` | Demande une confirmation (Confirmer / Annuler, annulation automatique après 10 s) avant de lancer la marche forcée. L'arrêt reste immédiat. `false` pour la désactiver. |
+| `force_duration` | `3` | Durée proposée par défaut (heures) ; sert aussi de repli si le minuteur n'expose pas `duration`. |
+| `force_durations` | `[3, 6, 9, 12]` | Durées au choix dans la confirmation (heures). |
+| `confirm_force` | `true` | Demande une confirmation avec choix de la durée (Confirmer / Annuler, annulation automatique après 10 s) avant de lancer la marche forcée. L'arrêt reste immédiat. Avec `false`, la marche forcée démarre aussitôt avec la durée du minuteur, sans choix. |
+| `notify_service` | *(vide)* | Service de notification du smartphone, par exemple `notify.mobile_app_mon_telephone`. Vide : pas de notification. |
+| `notify_default` | `true` | Case « Me notifier sur mon téléphone » cochée par défaut dans la confirmation. |
 | `cost_day`, `cost_month`, `cost_cycle` | voir ci-dessus | Capteurs de coût ; laisser vide pour masquer une tuile. |
 | `last_heat` | `input_datetime.cumulus_derniere_chauffe` | Date et heure de la dernière chauffe. |
 | `automation` | `automation.gestion_cumulus_tempo_rte_dev` | Automatisation de gestion (affiche « désactivée » si elle est coupée). |
@@ -116,7 +125,27 @@ show_tempo: true
 
 - **Interrupteur de marche forcée** : la carte ne fait que basculer le booléen. Le démarrage et l'annulation du minuteur restent confiés à votre automatisation (ici « fin de la marche forcée après 3 h »), pour ne pas dupliquer la logique.
 - **Prochaine chauffe** : calculée côté navigateur avec la même règle que l'automatisation. Une nuit est active lorsque le numéro ordinal du jour où elle commence est pair (`date.toordinal() % 2 == 0` en Python). Si la prochaine chauffe affichée ne correspond pas à la vôtre, mettez `schedule_parity: 1`.
+- **Durée au choix** : l'automatisation démarre le minuteur avec sa durée par défaut (3 h). Quand vous choisissez une autre durée, la carte détecte le minuteur actif et le redémarre avec `timer.start` et la durée choisie (jusqu'à 3 essais en 20 s). L'automatisation « fin de la marche forcée » n'a pas besoin de changer : elle coupe la marche forcée à la fin du minuteur, quelle que soit sa durée.
+- **Notification** : envoyée par la carte au moment de la confirmation, via `notify_service`. La carte ne peut pas envoyer de message à la fin du minuteur si le tableau de bord est fermé : pour une notification de fin, utilisez une automatisation (exemple ci-dessous).
 - **Compte à rebours** : calculé à partir de l'attribut `finishes_at` du minuteur, sans appels supplémentaires à Home Assistant.
+
+### Notification de fin (facultatif)
+
+À ajouter si vous voulez être prévenu quand la marche forcée se termine, tableau de bord fermé. Si votre automatisation existante envoie déjà un message de fin, adaptez-la plutôt (son texte doit citer la durée réelle, pas « 3 h »).
+
+```yaml
+alias: Cumulus – notification de fin de marche forcée
+triggers:
+  - trigger: event
+    event_type: timer.finished
+    event_data:
+      entity_id: timer.cumulus_marche_forcee
+actions:
+  - action: notify.mobile_app_mon_telephone
+    data:
+      title: "🚿 Marche forcée terminée"
+      message: "Le cumulus reprend son programme."
+```
 
 ## Développement
 

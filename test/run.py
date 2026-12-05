@@ -39,6 +39,7 @@ async def main():
               calls == [["homeassistant", "toggle", {"entity_id": "switch.cumulus"}]], calls)
 
         # 3. Marche forcée : confirmation obligatoire avant le lancement
+        cfgN = json.dumps({"type": "custom:cumulus-card", "notify_service": "notify.mobile_app_pixel"})
         sr = "document.querySelector('cumulus-card').shadowRoot"
         await page.evaluate("window.__calls.length = 0")
         await page.evaluate(sr + ".querySelector('[data-action=toggle-force]').click()")
@@ -70,9 +71,62 @@ async def main():
         await page.evaluate("window.__calls.length = 0")
         await page.evaluate(sr + ".querySelector('[data-action=toggle-force]').click()")
         check("arrêt de la marche forcée : immédiat, sans confirmation", await page.evaluate("window.__calls.length") == 1)
+        await page.evaluate("mount(%s, makeHass())" % cfgN)
+        await page.evaluate(sr + ".querySelector('[data-action=toggle-force]').click()")
+        await page.evaluate(sr + ".querySelector('[data-action=pick-duration][data-hours=\"6\"]').click()")
+        await page.screenshot(path=str(ROOT.parent / "docs" / "screenshot-confirm.png"), clip={"x":0,"y":0,"width":480,"height":700})
+
+        # 3b. Choix de la durée (3/6/9/12 h) et notification smartphone
+        await page.evaluate("mount(%s, makeHass())" % cfgN)
+        await page.evaluate("window.__calls.length = 0")
+        await page.evaluate(sr + ".querySelector('[data-action=toggle-force]').click()")
+        t = await text(page)
+        check("confirmation : 4 durées proposées", all(x in t for x in ["3 h", "6 h", "9 h", "12 h"]) and "Durée de chauffe" in t, t[:300])
+        check("confirmation : bascule de notification proposée", "Me notifier sur mon téléphone" in t)
+        await page.evaluate(sr + ".querySelector('[data-action=pick-duration][data-hours=\"6\"]').click()")
+        t = await text(page)
+        check("choix 6 h : texte mis à jour", "chauffera pendant 6 h" in t, t[:300])
+        await page.evaluate(sr + ".querySelector('[data-action=confirm-force]').click()")
+        calls = await page.evaluate("window.__calls")
+        check("confirmation 6 h : bascule du booléen + notification",
+              len(calls) == 2 and calls[0][:2] == ["input_boolean", "toggle"] and calls[1][:2] == ["notify", "mobile_app_pixel"], calls)
+        check("notification : message avec durée et heure de fin",
+              "6 h" in calls[1][2]["message"] and "fin prévue à" in calls[1][2]["message"], calls[1])
+        # L'automatisation démarre le minuteur en 3 h : la carte le redémarre en 6 h
+        await page.evaluate("window.__calls.length = 0")
+        fin3 = "new Date(Date.now()+3*3600e3).toISOString()"
+        await page.evaluate("""() => { const c = document.querySelector('cumulus-card'); c.hass = makeHass({states: {
+            'input_boolean.marche_forcee_cumulus': {state:'on', attributes:{}},
+            'timer.cumulus_marche_forcee': {state:'active', attributes:{duration:'3:00:00', finishes_at: %s}}}}); }""" % fin3)
+        calls = await page.evaluate("window.__calls")
+        check("minuteur à 3 h détecté : timer.start 06:00:00",
+              calls == [["timer", "start", {"entity_id": "timer.cumulus_marche_forcee", "duration": "06:00:00"}]], calls)
+        await page.evaluate("window.__calls.length = 0")
+        await page.evaluate("""() => { const c = document.querySelector('cumulus-card'); c.hass = makeHass({states: {
+            'input_boolean.marche_forcee_cumulus': {state:'on', attributes:{}},
+            'timer.cumulus_marche_forcee': {state:'active', attributes:{duration:'6:00:00', finishes_at: new Date(Date.now()+6*3600e3).toISOString()}}}}); }""")
+        await page.wait_for_timeout(1500)
+        check("minuteur à 6 h : plus aucun appel", await page.evaluate("window.__calls.length") == 0)
+        t = await text(page)
+        check("affichage : fin à HH:MM", "fin à" in t, t[:300])
+        # 3 h choisi (défaut) : pas de redémarrage du minuteur
+        await page.evaluate("mount(%s, makeHass())" % cfgN)
+        await page.evaluate("window.__calls.length = 0")
+        await page.evaluate(sr + ".querySelector('[data-action=toggle-force]').click()")
+        await page.evaluate(sr + ".querySelector('[data-action=toggle-notify]').click()")
+        await page.evaluate(sr + ".querySelector('[data-action=confirm-force]').click()")
+        calls = await page.evaluate("window.__calls")
+        check("notification décochée, 3 h : seulement le booléen", len(calls) == 1 and calls[0][1] == "toggle", calls)
+        await page.evaluate("""() => { const c = document.querySelector('cumulus-card'); c.hass = makeHass({states: {
+            'input_boolean.marche_forcee_cumulus': {state:'on', attributes:{}},
+            'timer.cumulus_marche_forcee': {state:'active', attributes:{duration:'3:00:00', finishes_at: new Date(Date.now()+3*3600e3).toISOString()}}}}); }""")
+        await page.wait_for_timeout(1200)
+        check("3 h choisies : pas de timer.start", await page.evaluate("window.__calls.length") == 1)
+        # sans notify_service : pas de bascule de notification
         await page.evaluate("mount(%s, makeHass())" % json.dumps(CONFIG))
         await page.evaluate(sr + ".querySelector('[data-action=toggle-force]').click()")
-        await page.screenshot(path=str(ROOT.parent / "docs" / "screenshot-confirm.png"), clip={"x":0,"y":0,"width":480,"height":620})
+        check("sans service : pas de ligne notification", "Me notifier" not in await text(page))
+        await page.evaluate(sr + ".querySelector('[data-action=cancel-force]').click()")
 
         # 4. Chauffe + marche forcée active avec compte à rebours
         await page.evaluate("""() => {
@@ -135,6 +189,9 @@ async def main():
         }""")
         sch = await page.evaluate("window.__ed.querySelector('ha-form').schema.length")
         check("éditeur : ha-form créé avec un schéma", sch >= 5, sch)
+        fields = await page.evaluate("JSON.stringify(window.__ed.querySelector('ha-form').schema)")
+        check("éditeur : durées, service de notification, notification par défaut",
+              all(k in fields for k in ["force_durations", "notify_service", "notify_default"]))
         evt = await page.evaluate("""() => new Promise(res => {
           window.__ed.addEventListener('config-changed', e => res(e.detail.config));
           const f = window.__ed.querySelector('ha-form');

@@ -45,10 +45,21 @@
   pre { margin: 0; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: .8rem;
     background: var(--secondary-background-color); color: var(--primary-text-color); }
   .note { font-size: .8rem; color: var(--secondary-text-color); margin-top: 8px; }
+  #toast { position: fixed; top: 16px; right: 16px; z-index: 10; max-width: min(340px, calc(100vw - 32px));
+    display: flex; gap: 10px; padding: 12px 14px; border-radius: 16px; background: var(--panel-bg); color: var(--primary-text-color);
+    box-shadow: 0 6px 24px rgba(0,0,0,.28); border: 1px solid var(--divider-color);
+    transform: translateY(-140%); opacity: 0; transition: transform .25s, opacity .25s; pointer-events: none; }
+  #toast.show { transform: none; opacity: 1; }
+  #toast .app { font-size: .7rem; letter-spacing: .04em; text-transform: uppercase; color: var(--secondary-text-color); }
+  #toast .ttl { font-weight: 600; margin-top: 2px; }
+  #toast .msg { font-size: .9rem; margin-top: 2px; color: var(--secondary-text-color); }
+  #toast .ico-bell { flex: none; width: 36px; height: 36px; border-radius: 10px; background: var(--warning-color); color: #fff;
+    display: grid; place-items: center; }
   footer { margin-top: 24px; font-size: .85rem; color: var(--secondary-text-color); text-align: center; }
 </style>
 </head>
 <body>
+<div id="toast" role="status" aria-live="polite"></div>
 <main>
   <header>
     <div>
@@ -70,7 +81,8 @@
         <div class="btns" id="scenarios">
           <button class="b" data-scenario="off">Arrêté</button>
           <button class="b" data-scenario="heating">Chauffe en cours</button>
-          <button class="b" data-scenario="force">Marche forcée (compte à rebours)</button>
+          <button class="b" data-scenario="force">Marche forcée 3 h (compte à rebours)</button>
+          <button class="b" data-scenario="force6">Marche forcée 6 h</button>
           <button class="b" data-scenario="force-end">Fin de marche forcée (10 s)</button>
         </div>
       </div>
@@ -78,9 +90,11 @@
       <div class="panel">
         <h2>Options de la carte</h2>
         <div class="btns">
-          <button class="b" id="confirm-opt" aria-pressed="true">Confirmation avant la marche forcée</button>
+          <button class="b" id="confirm-opt" aria-pressed="true">Confirmation et choix de la durée</button>
+          <button class="b" id="notify-opt" aria-pressed="true">Notification smartphone</button>
         </div>
-        <p class="note">Correspond à <code>confirm_force</code> : activée par défaut, désactivable dans l'éditeur ou le YAML.</p>
+        <p class="note"><code>confirm_force</code> (confirmation + durées 3, 6, 9, 12 h) et <code>notify_service</code>
+          (notification sur le téléphone) : à régler dans l'éditeur ou le YAML. Ici, la notification s'affiche en haut à droite.</p>
       </div>
 
       <div class="panel">
@@ -100,9 +114,9 @@
 
       <div class="panel">
         <h2>Essayez la carte</h2>
-        <p class="hint">Le bouton rond allume ou éteint le cumulus. L'interrupteur « Marche forcée » demande d'abord une confirmation
-          (Confirmer / Annuler, annulation automatique après 10 s), puis lance le minuteur de 3 h comme avec l'automatisation décrite
-          dans le README ; l'arrêt est immédiat. Un clic sur une tuile ouvrirait normalement la fiche de l'entité :
+        <p class="hint">Le bouton rond allume ou éteint le cumulus. L'interrupteur « Marche forcée » ouvre une confirmation :
+          choisissez la durée (3, 6, 9 ou 12 h), cochez ou non la notification sur votre téléphone, puis Confirmer
+          (annulation automatique après 10 s). L'arrêt est immédiat. Un clic sur une tuile ouvrirait normalement la fiche de l'entité :
           ici, il est affiché dans le journal ci-dessous.</p>
         <pre id="log">En attente d'une action…</pre>
       </div>
@@ -143,10 +157,35 @@ customElements.define("ha-card", class extends HTMLElement {
     heating: false,
     force: false,
     finishesAt: null,
+    durationS: 3 * 3600,
     today: "BLUE",
     tomorrow: "Inconnu",
     scenario: "off",
   };
+
+  function hms(sec) {
+    const p = (n) => String(n).padStart(2, "0");
+    return `${Math.floor(sec / 3600)}:${p(Math.floor((sec % 3600) / 60))}:${p(sec % 60)}`;
+  }
+
+  function parseHms(value) {
+    const m = /^(\d+):(\d{2}):(\d{2})$/.exec(String(value));
+    return m ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) : null;
+  }
+
+  /* Notification simulée, comme sur un smartphone. */
+  let toastTimer = null;
+  function toast(title, message) {
+    const el = $("#toast");
+    el.innerHTML = '<div class="ico-bell"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" ' +
+      'stroke-linecap="round" stroke-linejoin="round"><path d="M18 16v-5a6 6 0 1 0-12 0v5l-2 2h16z"/><path d="M10 21h4"/></svg></div>' +
+      '<div><div class="app">Home Assistant · maintenant</div><div class="ttl"></div><div class="msg"></div></div>';
+    $(".ttl", el).textContent = title;
+    $(".msg", el).textContent = message;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 7000);
+  }
 
   function buildStates() {
     const on = model.heating;
@@ -159,7 +198,7 @@ customElements.define("ha-card", class extends HTMLElement {
       "sensor.cumulus_energy": st("971.19", { unit_of_measurement: "kWh" }),
       "input_boolean.marche_forcee_cumulus": st(model.force ? "on" : "off"),
       "timer.cumulus_marche_forcee": model.force && finishes
-        ? st("active", { duration: "3:00:00", finishes_at: finishes })
+        ? st("active", { duration: hms(model.durationS), finishes_at: finishes })
         : st("idle", { duration: "3:00:00" }),
       "sensor.cout_cumulus_jour": st(on ? "0.31" : "0", { unit_of_measurement: "€" }),
       "sensor.cout_cumulus_mois": st("9.5462", { unit_of_measurement: "€" }),
@@ -193,10 +232,21 @@ customElements.define("ha-card", class extends HTMLElement {
       log(`homeassistant.toggle → switch.cumulus (${model.heating ? "on" : "off"})`);
     } else if (domain === "input_boolean" && service === "toggle" && id === "input_boolean.marche_forcee_cumulus") {
       model.force = !model.force;
-      model.finishesAt = model.force ? Date.now() + FORCE_TOTAL_S * 1000 : null;
-      // L'automatisation d'origine allume le cumulus pendant la marche forcée.
+      // L'automatisation d'origine démarre le minuteur avec sa durée par défaut (3 h) et allume le cumulus.
+      model.durationS = 3 * 3600;
+      model.finishesAt = model.force ? Date.now() + model.durationS * 1000 : null;
       if (model.force) model.heating = true;
       log(`input_boolean.toggle → marche forcée (${model.force ? "on, minuteur 3 h démarré" : "off, minuteur annulé"})`);
+    } else if (domain === "timer" && service === "start" && id === "timer.cumulus_marche_forcee") {
+      const sec = parseHms(data.duration);
+      if (sec) {
+        model.durationS = sec;
+        model.finishesAt = Date.now() + sec * 1000;
+      }
+      log(`timer.start → ${data.duration} (minuteur redémarré avec la durée choisie)`);
+    } else if (domain === "notify") {
+      toast(data.title, data.message);
+      log(`notify.${service} → « ${data.message} »`);
     } else {
       log(`${domain}.${service} ${JSON.stringify(data)}`);
     }
@@ -209,13 +259,14 @@ customElements.define("ha-card", class extends HTMLElement {
       states: buildStates(),
       language: "fr",
       locale: { language: "fr" },
+      services: { notify: { mobile_app_pixel_8: {} } },
       callService,
     };
   }
 
   /* ----------------------------- la carte ---------------------------- */
   const card = document.createElement("cumulus-card");
-  const cardConfig = { type: "custom:cumulus-card", confirm_force: true };
+  const cardConfig = { type: "custom:cumulus-card", confirm_force: true, notify_service: "notify.mobile_app_pixel_8" };
   card.setConfig(cardConfig);
   card.addEventListener("hass-more-info", (ev) => log(`more-info → ${ev.detail.entityId}`));
   $("#stage").appendChild(card);
@@ -232,15 +283,19 @@ customElements.define("ha-card", class extends HTMLElement {
   /* ---------------------------- scénarios ---------------------------- */
   function applyScenario(name) {
     model.scenario = name;
+    const base = { durationS: FORCE_TOTAL_S };
     if (name === "off") {
-      Object.assign(model, { heating: false, force: false, finishesAt: null });
+      Object.assign(model, base, { heating: false, force: false, finishesAt: null });
     } else if (name === "heating") {
-      Object.assign(model, { heating: true, force: false, finishesAt: null });
+      Object.assign(model, base, { heating: true, force: false, finishesAt: null });
     } else if (name === "force") {
       // 45 min déjà écoulées : il reste 2 h 15 min.
-      Object.assign(model, { heating: true, force: true, finishesAt: Date.now() + (FORCE_TOTAL_S - 45 * 60) * 1000 });
+      Object.assign(model, base, { heating: true, force: true, finishesAt: Date.now() + (FORCE_TOTAL_S - 45 * 60) * 1000 });
+    } else if (name === "force6") {
+      // 6 h choisies, 30 min déjà écoulées : il reste 5 h 30 min.
+      Object.assign(model, { durationS: 6 * 3600, heating: true, force: true, finishesAt: Date.now() + 5.5 * 3600 * 1000 });
     } else if (name === "force-end") {
-      Object.assign(model, { heating: true, force: true, finishesAt: Date.now() + 10 * 1000 });
+      Object.assign(model, base, { heating: true, force: true, finishesAt: Date.now() + 10 * 1000 });
     }
     log(`scénario : ${$(`[data-scenario="${name}"]`).textContent}`);
     refresh();
@@ -264,7 +319,8 @@ customElements.define("ha-card", class extends HTMLElement {
     if (model.force && model.finishesAt && Date.now() >= model.finishesAt) {
       model.force = false;
       model.finishesAt = null;
-      if (model.scenario === "force-end" || model.scenario === "force") model.scenario = null;
+      model.durationS = FORCE_TOTAL_S;
+      if (["force-end", "force", "force6"].includes(model.scenario)) model.scenario = null;
       log("Minuteur terminé → marche forcée coupée (le cumulus reprend son programme)");
       refresh();
     }
@@ -277,6 +333,15 @@ customElements.define("ha-card", class extends HTMLElement {
     confirmBtn.setAttribute("aria-pressed", String(cardConfig.confirm_force));
     card.setConfig({ ...cardConfig });
     log(`confirm_force : ${cardConfig.confirm_force}`);
+  });
+
+  const notifyBtn = $("#notify-opt");
+  notifyBtn.addEventListener("click", () => {
+    const on = !cardConfig.notify_service;
+    cardConfig.notify_service = on ? "notify.mobile_app_pixel_8" : "";
+    notifyBtn.setAttribute("aria-pressed", String(on));
+    card.setConfig({ ...cardConfig });
+    log(`notify_service : ${on ? cardConfig.notify_service : "(désactivé)"}`);
   });
 
   /* ------------------------------ thème ------------------------------ */

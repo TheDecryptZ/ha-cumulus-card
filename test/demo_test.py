@@ -75,6 +75,31 @@ with sync_playwright() as p:
     check("option réactivée : confirmation demandée", "Lancer la marche forcée ?" in txt(page))
     click_card(page, "[data-action=cancel-force]")
 
+    # Durée au choix + notification smartphone
+    page.click('[data-scenario="off"]')
+    click_card(page, "[data-action=toggle-force]")
+    t = txt(page)
+    check("démo : durées 3/6/9/12 h et notification proposées",
+          all(x in t for x in ["3 h", "6 h", "9 h", "12 h", "Me notifier sur mon téléphone"]), t[:250])
+    click_card(page, "[data-action=pick-duration][data-hours='6']")
+    click_card(page, "[data-action=confirm-force]")
+    page.wait_for_timeout(600)
+    t = txt(page)
+    check("démo : marche forcée 6 h (minuteur redémarré en 6 h)", "Active" in t and ("5 h 59 min" in t or "6 h 00 min" in t), t)
+    check("démo : heure de fin affichée", "fin à" in t, t)
+    check("démo : notification smartphone affichée",
+          page.evaluate("document.querySelector('#toast').classList.contains('show')") and "6 h" in page.inner_text("#toast"),
+          page.inner_text("#toast"))
+    page.click('[data-scenario="off"]')
+    page.click("#notify-opt")
+    click_card(page, "[data-action=toggle-force]")
+    check("démo : sans notification, pas de bascule", "Me notifier" not in txt(page))
+    click_card(page, "[data-action=cancel-force]")
+    page.click("#notify-opt")
+    page.click('[data-scenario="force6"]')
+    t = txt(page)
+    check("démo : scénario 6 h (5 h 29/30 min restantes)", "5 h 29 min" in t or "5 h 30 min" in t, t)
+
     # Tempo
     page.click('[data-day="today"][data-color="RED"]')
     page.click('[data-day="tomorrow"][data-color="WHITE"]')

@@ -35,7 +35,7 @@ window.makeHass = function (over = {}) {
     "sensor.cout_cumulus_jour": st("0", { unit_of_measurement: "€" }),
     "sensor.cout_cumulus_mois": st("9.5462", { unit_of_measurement: "€" }),
     "sensor.cout_cumulus_cycle": st("12.8033", { unit_of_measurement: "€" }),
-    "input_datetime.cumulus_derniere_chauffe": st("2026-11-21 05:20:00"),
+    "input_datetime.cumulus_derniere_chauffe": st((() => { const d = new Date(); d.setDate(d.getDate() - 1); const p = (n) => String(n).padStart(2, "0"); return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} 05:20:00`; })()),
     "sensor.myelectricaldata_tempo_today": st("BLUE"),
     "sensor.myelectricaldata_tempo_tomorrow": st("Inconnu"),
     "automation.gestion_cumulus_tempo_rte_dev": st("on"),
