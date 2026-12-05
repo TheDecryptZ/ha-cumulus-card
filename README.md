@@ -160,4 +160,4 @@ python3 test/demo_test.py            # tests de la page de démo (index.html)
 
 ## Licence
 
-[MIT](LICENSE)
+[MIT](LICENSE) Copyright (c) 2026 TheDecryptZ 
